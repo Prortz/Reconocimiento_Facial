@@ -191,19 +191,19 @@
                                 👋 ¡Hola! Soy tu asistente inteligente de control de acceso. ¿En qué puedo ayudarte hoy?
                             </div>
                         </div>
-                        <div class="chat-chips-container">
-                            <button class="chat-chip" data-query="Abre la puerta">🚪 Abrir Puerta</button>
-                            <button class="chat-chip" data-query="Genera una clave para Visita">🔑 Crear PIN
-                                Visita</button>
-                            <button class="chat-chip" data-query="¿Quién ha entrado hoy?">📜 ¿Quién entró hoy?</button>
-                            <button class="chat-chip" data-query="¿Quiénes son los residentes?">👥 Residentes</button>
+                        <div class="chat-chips-container" id="chat-chips-container">
+                            <button type="button" class="chat-chip" data-query="Abre la puerta">🚪 Abrir Puerta</button>
+                            <button type="button" class="chat-chip" data-query="Genera una clave para Visita">🔑 Crear PIN Visita</button>
+                            <button type="button" class="chat-chip" data-query="¿Quién ha entrado hoy?">📜 ¿Quién entró hoy?</button>
+                            <button type="button" class="chat-chip" data-query="¿Quiénes son los residentes?">👥 Residentes</button>
                         </div>
-                        <form id="chat-form" class="chat-input-row">
+                        <form id="chat-form" class="chat-input-row" onsubmit="return false;">
                             <input type="text" id="chat-input"
                                 placeholder="Escribe una pregunta o comando (ej. ¿Quién entró hoy?)..."
                                 autocomplete="off">
                             <button type="submit" class="btn btn-primary">Enviar</button>
                         </form>
+
                     </div>
                 </div>
             </div>

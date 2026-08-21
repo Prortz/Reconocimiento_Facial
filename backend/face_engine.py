@@ -1,3 +1,4 @@
+import threading
 from pathlib import Path
 import cv2
 import numpy as np
@@ -16,7 +17,7 @@ from backend.config import (
     COOLDOWN_SECONDS, FACE_MODEL, FACE_DETECTOR,
     ENABLE_LIVENESS_DETECTION, LIVENESS_THRESHOLD
 )
-from backend.database import User, AccessLog
+from backend.database import User, AccessLog, log_event
 from backend.hardware_controller import hardware_system
 
 logger = logging.getLogger("FaceEngine")
@@ -25,19 +26,22 @@ logger = logging.getLogger("FaceEngine")
 last_log_times: Dict[str, float] = {}
 user_last_event_type: Dict[str, str] = {}  # Tracks "ENTRY" or "EXIT" state
 
-# Lazy loading for DeepFace
+# Thread-safe lazy loading for DeepFace
 _deepface_module = None
+_deepface_lock = threading.Lock()
 
 def get_deepface():
     global _deepface_module
     if _deepface_module is None:
-        try:
-            from deepface import DeepFace
-            _deepface_module = DeepFace
-            logger.info("DeepFace module loaded successfully.")
-        except Exception as e:
-            logger.error(f"Error loading DeepFace: {e}")
-            _deepface_module = False
+        with _deepface_lock:
+            if _deepface_module is None:
+                try:
+                    from deepface import DeepFace
+                    _deepface_module = DeepFace
+                    logger.info("DeepFace module loaded successfully.")
+                except Exception as e:
+                    logger.error(f"Error loading DeepFace: {e}")
+                    _deepface_module = False
     return _deepface_module if _deepface_module is not False else None
 
 
@@ -47,10 +51,14 @@ class FaceEngine:
         self.models_dir = Path(__file__).resolve().parent / "models"
         self.models_dir.mkdir(exist_ok=True)
         
+        # Thread lock for OpenCV YuNet (not thread-safe across concurrent FastAPI requests)
+        self._yunet_lock = threading.Lock()
+
         # 1. Setup YuNet ONNX face detector
         self.yunet_model_path = self.models_dir / "face_detection_yunet_2023mar.onnx"
         self.yunet_detector = None
         self._init_yunet()
+
 
         # 2. Setup Haar Cascade Fallback
         cascade_local = Path(__file__).resolve().parent / "haarcascade_frontalface_default.xml"
@@ -81,14 +89,24 @@ class FaceEngine:
         except Exception as e:
             logger.warning(f"Could not initialize YuNet detector: {e}. Will use fallback cascade/DeepFace.")
 
-    def base64_to_image(self, base64_string: str) -> np.ndarray:
+    def base64_to_image(self, base64_string: str) -> Optional[np.ndarray]:
         """Converts a base64 encoded image string to OpenCV BGR image format."""
-        if "," in base64_string:
-            base64_string = base64_string.split(",")[1]
-        image_bytes = base64.b64decode(base64_string)
-        nparr = np.frombuffer(image_bytes, np.uint8)
-        img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
-        return img
+        try:
+            if not base64_string or not isinstance(base64_string, str):
+                return None
+            if "," in base64_string:
+                base64_string = base64_string.split(",")[1]
+            image_bytes = base64.b64decode(base64_string)
+            if not image_bytes:
+                return None
+            nparr = np.frombuffer(image_bytes, np.uint8)
+            img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
+            if img is None or not isinstance(img, np.ndarray) or img.size == 0 or len(img.shape) < 2:
+                return None
+            return img
+        except Exception as e:
+            logger.error(f"Error decoding base64 image: {e}")
+            return None
 
     def align_face(self, img: np.ndarray, right_eye: Tuple[float, float], left_eye: Tuple[float, float]) -> np.ndarray:
         """
@@ -217,42 +235,53 @@ class FaceEngine:
         Detects faces using YuNet (with landmarks) or Haar Cascade fallback.
         Returns a list of dicts: {'box': (x,y,w,h), 'landmarks': (right_eye, left_eye) or None}
         """
+        if img is None or not isinstance(img, np.ndarray) or img.size == 0 or len(img.shape) < 2:
+            return []
+
         img_h, img_w = img.shape[:2]
+        if img_h < 10 or img_w < 10:
+            return []
+
         detected = []
 
         if self.yunet_detector is not None:
             try:
-                self.yunet_detector.setInputSize((img_w, img_h))
-                _, faces = self.yunet_detector.detect(img)
-                if faces is not None:
-                    for f in faces:
-                        box = (int(f[0]), int(f[1]), int(f[2]), int(f[3]))
-                        right_eye = (float(f[4]), float(f[5]))
-                        left_eye = (float(f[6]), float(f[7]))
-                        score = float(f[14])
-                        if score >= 0.5:
-                            detected.append({
-                                "box": box,
-                                "landmarks": (right_eye, left_eye),
-                                "score": score
-                            })
+                with self._yunet_lock:
+                    self.yunet_detector.setInputSize((img_w, img_h))
+                    _, faces = self.yunet_detector.detect(img)
+                    if faces is not None:
+                        for f in faces:
+                            box = (int(f[0]), int(f[1]), int(f[2]), int(f[3]))
+                            right_eye = (float(f[4]), float(f[5]))
+                            left_eye = (float(f[6]), float(f[7]))
+                            score = float(f[14])
+                            if score >= 0.5:
+                                detected.append({
+                                    "box": box,
+                                    "landmarks": (right_eye, left_eye),
+                                    "score": score
+                                })
             except Exception as e:
-                logger.error(f"YuNet detection error: {e}")
+                logger.warning(f"YuNet detection exception: {e}. Fallback to Cascade.")
 
         # Fallback to Haar Cascade if YuNet found nothing or failed
         if not detected:
-            gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-            rects = self.face_cascade.detectMultiScale(
-                gray, scaleFactor=1.1, minNeighbors=5, minSize=(60, 60)
-            )
-            for (x, y, w, h) in rects:
-                detected.append({
-                    "box": (int(x), int(y), int(w), int(h)),
-                    "landmarks": None,
-                    "score": 0.8
-                })
+            try:
+                gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+                rects = self.face_cascade.detectMultiScale(
+                    gray, scaleFactor=1.1, minNeighbors=5, minSize=(60, 60)
+                )
+                for (x, y, w, h) in rects:
+                    detected.append({
+                        "box": (int(x), int(y), int(w), int(h)),
+                        "landmarks": None,
+                        "score": 0.8
+                    })
+            except Exception as e:
+                logger.error(f"Haar Cascade detection error: {e}")
 
         return detected
+
 
     def detect_and_recognize(self, frame_base64: str, db: Session) -> Dict:
         """

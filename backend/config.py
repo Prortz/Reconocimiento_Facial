@@ -32,3 +32,19 @@ ESP32_WEBHOOK_URL = os.getenv("ESP32_WEBHOOK_URL", "http://192.168.1.100/unlock"
 
 # Gemini AI Key
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
+
+# IP Camera & RTSP Settings (EZVIZ)
+RTSP_USER = os.getenv("RTSP_USER", "admin")
+RTSP_VERIFICATION_CODE = os.getenv("RTSP_VERIFICATION_CODE", "VERIFICATION_CODE")
+RTSP_IP = os.getenv("RTSP_IP", "192.168.1.100")
+RTSP_PORT = int(os.getenv("RTSP_PORT", "554"))
+RTSP_STREAM_PATH = os.getenv("RTSP_STREAM_PATH", "/h264/ch1/main/")
+
+DEFAULT_RTSP_URL = f"rtsp://{RTSP_USER}:{RTSP_VERIFICATION_CODE}@{RTSP_IP}:{RTSP_PORT}{RTSP_STREAM_PATH}"
+RTSP_URL = os.getenv("RTSP_URL", DEFAULT_RTSP_URL)
+RTSP_TIMEOUT_SECONDS = float(os.getenv("RTSP_TIMEOUT_SECONDS", "3.0"))
+
+# Local Camera Fallback Settings (Laptop/Webcam)
+ENABLE_FALLBACK_LOCAL_CAM = os.getenv("ENABLE_FALLBACK_LOCAL_CAM", "True").lower() == "true"
+LOCAL_CAM_INDEX = int(os.getenv("LOCAL_CAM_INDEX", "0"))
+

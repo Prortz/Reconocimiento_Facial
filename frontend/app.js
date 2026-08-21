@@ -214,7 +214,7 @@ function triggerGreenLightAlert(name) {
         gain.connect(audioCtx.destination);
         osc.start();
         osc.stop(audioCtx.currentTime + 0.4);
-    } catch (e) {}
+    } catch (e) { }
 
     setTimeout(() => {
         accessLightOverlay.classList.add("hidden");
@@ -516,7 +516,7 @@ passcodeForm.addEventListener("submit", async (e) => {
 async function sendChatMessage(msg) {
     if (!msg) return;
     appendChatMessage("user", msg);
-    chatInput.value = "";
+    if (chatInput) chatInput.value = "";
 
     // Show typing indicator
     const typingId = "typing-" + Date.now();
@@ -524,8 +524,10 @@ async function sendChatMessage(msg) {
     typingDiv.className = "chat-bubble bot-bubble";
     typingDiv.id = typingId;
     typingDiv.innerHTML = "<span class='typing-dots'>⏳ Procesando...</span>";
-    chatMessages.appendChild(typingDiv);
-    chatMessages.scrollTop = chatMessages.scrollHeight;
+    if (chatMessages) {
+        chatMessages.appendChild(typingDiv);
+        chatMessages.scrollTop = chatMessages.scrollHeight;
+    }
 
     try {
         const res = await fetch(`${API_BASE}/api/assistant`, {
@@ -536,7 +538,17 @@ async function sendChatMessage(msg) {
         const data = await res.json();
         const typingEl = document.getElementById(typingId);
         if (typingEl) typingEl.remove();
-        appendChatMessage("bot", data.response);
+
+        const responseText = data.response || "No se obtuvo respuesta.";
+        appendChatMessage("bot", responseText);
+
+        // Auto-refresh state if assistant unlocked door or created passcode
+        if (responseText.includes("Mecanismo de Puerta Activado") || responseText.includes("Puerta desbloqueada")) {
+            triggerGreenLightAlert("Apertura por Asistente IA");
+            refreshLogs();
+        } else if (responseText.includes("Clave Temporal") || responseText.includes("Código PIN")) {
+            refreshPasscodes();
+        }
     } catch (err) {
         const typingEl = document.getElementById(typingId);
         if (typingEl) typingEl.remove();
@@ -544,33 +556,53 @@ async function sendChatMessage(msg) {
     }
 }
 
-chatForm.addEventListener("submit", (e) => {
-    e.preventDefault();
-    e.stopPropagation();
-    const msg = chatInput.value.trim();
-    sendChatMessage(msg);
-});
-
-// FIX: usar SubmitEvent con bubbles+cancelable para que preventDefault funcione
-chatChips.forEach(chip => {
-    chip.addEventListener("click", (e) => {
+if (chatForm) {
+    chatForm.addEventListener("submit", (e) => {
         e.preventDefault();
         e.stopPropagation();
-        const query = chip.dataset.query;
+        const msg = chatInput ? chatInput.value.trim() : "";
+        if (msg) {
+            sendChatMessage(msg);
+        }
+        return false;
+    });
+}
+
+// Delegate events for preset message chips to prevent form submits or tab redirects
+const chatChipsContainer = document.getElementById("chat-chips-container");
+if (chatChipsContainer) {
+    chatChipsContainer.addEventListener("click", (e) => {
+        const chip = e.target.closest(".chat-chip");
+        if (!chip) return;
+        e.preventDefault();
+        e.stopPropagation();
+        const query = chip.dataset.query || chip.getAttribute("data-query");
         if (query) {
-            chatInput.value = query;
+            if (chatInput) chatInput.value = query;
             sendChatMessage(query);
         }
     });
-});
+}
 
 function appendChatMessage(sender, text) {
+    if (!chatMessages) return;
     const div = document.createElement("div");
     div.className = `chat-bubble ${sender === 'user' ? 'user-bubble' : 'bot-bubble'}`;
-    div.innerHTML = text.replace(/\n/g, "<br>").replace(/`([^`]+)`/g, "<code>$1</code>");
+
+    let formatted = String(text || "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/\*\*(.*?)\*\*/g, "<strong>$1</strong>")
+        .replace(/\*(.*?)\*/g, "<em>$1</em>")
+        .replace(/`([^`]+)`/g, "<code>$1</code>")
+        .replace(/\n/g, "<br>");
+
+    div.innerHTML = formatted;
     chatMessages.appendChild(div);
     chatMessages.scrollTop = chatMessages.scrollHeight;
 }
+
 
 // Logs Filtering & Cleanup Listeners
 // FIX: Debounce en búsqueda de texto para no hacer request por cada tecla
@@ -627,7 +659,7 @@ async function refreshLogs() {
             `;
             tbody.appendChild(tr);
         });
-    } catch (e) {}
+    } catch (e) { }
 }
 
 // Fetch & Render Users Grid with Cache Busting & Actions
@@ -661,7 +693,7 @@ async function refreshUsers() {
             `;
             grid.appendChild(card);
         });
-    } catch (e) {}
+    } catch (e) { }
 }
 
 async function deleteUser(id) {
@@ -699,7 +731,7 @@ async function refreshPasscodes() {
             `;
             tbody.appendChild(tr);
         });
-    } catch (e) {}
+    } catch (e) { }
 }
 
 async function deletePasscode(id) {

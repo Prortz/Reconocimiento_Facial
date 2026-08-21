@@ -8,14 +8,36 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
-from backend.config import BASE_DIR, FACES_DIR, SNAPSHOTS_DIR, LOG_RETENTION_DAYS
-from backend.database import init_db, get_db, User, AccessLog, Passcode
-from backend.face_engine import face_engine
+from backend.database import (
+    init_db, get_db, User, AccessLog, Passcode, EventsLog,
+    log_event, query_events, cleanup_old_events
+)
+from backend.face_engine import face_engine, get_deepface
 from backend.passcode_engine import create_guest_passcode, verify_and_use_pin
 from backend.hardware_controller import hardware_system
 from backend.assistant import assistant_service
+from backend.main import execute_access_control_flow
+
 
 app = FastAPI(title="Smart Door Access Control & AI Assistant API")
+
+@app.on_event("startup")
+def startup_event():
+    """Pre-warms DB tables and DeepFace model in a single thread upon server boot."""
+    init_db()
+    get_deepface()
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+
+SNAPSHOTS_DIR = BASE_DIR / "backend" / "snapshots"
+FACES_DIR = BASE_DIR / "backend" / "faces"
+FRONTEND_DIR = BASE_DIR / "frontend"
+
+SNAPSHOTS_DIR.mkdir(parents=True, exist_ok=True)
+FACES_DIR.mkdir(parents=True, exist_ok=True)
+
+# Constantes del sistema
+LOG_RETENTION_DAYS = 30
 
 # Enable CORS for Mobile devices on same local network
 app.add_middleware(
@@ -28,6 +50,7 @@ app.add_middleware(
 
 # Initialize Database tables
 init_db()
+
 
 # Mount Static assets
 frontend_dir = BASE_DIR / "frontend"
@@ -284,45 +307,108 @@ def delete_passcode_endpoint(passcode_id: int, db: Session = Depends(get_db)):
 
 @app.post("/api/verify-pin")
 def verify_pin_endpoint(payload: PinVerifyPayload, db: Session = Depends(get_db)):
-    """Validates entered numeric PIN code from guest keypad."""
+    """Validates entered numeric PIN code from guest keypad and triggers door unlock + snapshot."""
     is_valid, msg, guest_name = verify_and_use_pin(db, payload.pin)
     if not is_valid:
+        log_event(db, event_type="UNKNOWN_ACCESS", actor_id=f"PIN_INVALID", status="FAILED", details={"msg": msg})
         raise HTTPException(status_code=400, detail=msg)
-    return {"status": "SUCCESS", "message": msg, "guest_name": guest_name, "door_unlocked": True}
+    
+    # Trigger full orchestrator flow (solenoid/servo unlock + camera snapshot + SQLite events log)
+    orchestration_res = execute_access_control_flow(
+        event_type="SERVO_TRIGGER",
+        actor_id=f"PIN_{guest_name}",
+        duration_seconds=5,
+        details={"pin_msg": msg, "guest_name": guest_name}
+    )
+    return {
+        "status": "SUCCESS",
+        "message": msg,
+        "guest_name": guest_name,
+        "door_unlocked": True,
+        "snapshot_path": orchestration_res.get("snapshot_path")
+    }
 
 @app.get("/api/logs")
 def get_access_logs(
     limit: int = 100,
     event_type: Optional[str] = None,
+    status: Optional[str] = None,
     search: Optional[str] = None,
     db: Session = Depends(get_db)
 ):
-    query = db.query(AccessLog)
-    if event_type and event_type != "ALL":
-        query = query.filter(AccessLog.event_type == event_type)
-    if search:
-        query = query.filter(AccessLog.user_name.ilike(f"%{search}%"))
+    """
+    Optimized fast query endpoint using B-Tree indexes on timestamp and (event_type, status).
+    Returns events from the new events_log table with backwards compatibility mapping.
+    """
+    events = query_events(db, limit=limit, event_type=event_type, status=status, search=search)
+    
+    # Fallback to legacy AccessLog if events_log is empty
+    if not events:
+        query = db.query(AccessLog)
+        if event_type and event_type != "ALL":
+            query = query.filter(AccessLog.event_type == event_type)
+        if search:
+            query = query.filter(AccessLog.user_name.ilike(f"%{search}%"))
+        legacy_logs = query.order_by(AccessLog.timestamp.desc()).limit(limit).all()
+        return [
+            {
+                "id": l.id,
+                "user_name": l.user_name,
+                "actor_id": l.user_name,
+                "access_type": l.access_type,
+                "event_type": l.event_type,
+                "status": "SUCCESS",
+                "timestamp": l.timestamp.strftime("%d/%m/%Y %H:%M:%S"),
+                "confidence": round(l.confidence * 100, 1),
+                "snapshot_path": l.snapshot_path
+            } for l in legacy_logs
+        ]
 
-    logs = query.order_by(AccessLog.timestamp.desc()).limit(limit).all()
     return [
         {
-            "id": l.id,
-            "user_name": l.user_name,
-            "access_type": l.access_type,
-            "event_type": l.event_type,
-            "timestamp": l.timestamp.strftime("%d/%m/%Y %H:%M:%S"),
-            "confidence": round(l.confidence * 100, 1),
-            "snapshot_path": l.snapshot_path
-        } for l in logs
+            "id": e.id,
+            "user_name": e.actor_id,
+            "actor_id": e.actor_id,
+            "access_type": "FACE" if "FACE" in e.event_type else ("PIN" if "PIN" in e.actor_id else "SYSTEM"),
+            "event_type": e.event_type,
+            "status": e.status,
+            "timestamp": e.timestamp.strftime("%d/%m/%Y %H:%M:%S"),
+            "snapshot_path": e.snapshot_path,
+            "details": e.details
+        } for e in events
+    ]
+
+@app.get("/api/events")
+def get_events_log(
+    limit: int = 100,
+    event_type: Optional[str] = None,
+    status: Optional[str] = None,
+    actor_id: Optional[str] = None,
+    search: Optional[str] = None,
+    db: Session = Depends(get_db)
+):
+    """Direct query endpoint for SQLite events_log table."""
+    events = query_events(db, limit=limit, event_type=event_type, status=status, actor_id=actor_id, search=search)
+    return [
+        {
+            "id": e.id,
+            "timestamp": e.timestamp.isoformat(),
+            "event_type": e.event_type,
+            "actor_id": e.actor_id,
+            "status": e.status,
+            "snapshot_path": e.snapshot_path,
+            "details": e.details
+        } for e in events
     ]
 
 @app.post("/api/logs/cleanup")
 def cleanup_old_access_logs(days: int = LOG_RETENTION_DAYS, db: Session = Depends(get_db)):
-    """Deletes access logs older than retention period (default 30 days)."""
+    """Deletes access logs and event logs older than retention period (default 30 days)."""
+    deleted_events = cleanup_old_events(db, days=days)
     cutoff_date = datetime.utcnow() - timedelta(days=days)
-    deleted_count = db.query(AccessLog).filter(AccessLog.timestamp < cutoff_date).delete()
+    deleted_legacy = db.query(AccessLog).filter(AccessLog.timestamp < cutoff_date).delete()
     db.commit()
-    return {"status": "SUCCESS", "deleted_logs": deleted_count, "retention_days": days}
+    return {"status": "SUCCESS", "deleted_events": deleted_events, "deleted_legacy_logs": deleted_legacy, "retention_days": days}
 
 @app.post("/api/assistant")
 def chat_assistant_endpoint(payload: ChatPayload, db: Session = Depends(get_db)):
@@ -332,8 +418,13 @@ def chat_assistant_endpoint(payload: ChatPayload, db: Session = Depends(get_db))
 
 @app.post("/api/hardware/unlock")
 def trigger_manual_unlock():
-    """Manually unlock the mechanical door from app UI."""
-    res = hardware_system.unlock_door(duration_seconds=5)
+    """Manually unlock the mechanical door from app UI and capture snapshot + log event."""
+    res = execute_access_control_flow(
+        event_type="SOLENOID_UNLOCK",
+        actor_id="MANUAL_UI",
+        duration_seconds=5,
+        details={"source": "WEB_UI_BUTTON"}
+    )
     return res
 
 @app.get("/api/hardware/status")
@@ -341,5 +432,6 @@ def get_hardware_status():
     return hardware_system.get_status()
 
 # Serve Frontend Index App
+
 if frontend_dir.exists():
     app.mount("/", StaticFiles(directory=str(frontend_dir), html=True), name="frontend")
