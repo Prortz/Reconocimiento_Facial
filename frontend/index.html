@@ -1,0 +1,336 @@
+<!DOCTYPE html>
+<html lang="es">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <meta name="theme-color" content="#0b0f17">
+    <meta name="mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+    <meta name="apple-mobile-web-app-title" content="Smart Access">
+    <title>Smart Access | Reconocimiento Facial & Control de Puerta</title>
+    <link rel="manifest" href="/manifest.json">
+    <link rel="apple-touch-icon" href="https://img.icons8.com/color/192/000000/fingerprint-scan.png">
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="style.css">
+</head>
+
+<body>
+    <div class="app-container">
+        <!-- Header -->
+        <header class="app-header">
+            <div class="logo">
+                <div class="shield-icon">🛡️</div>
+                <div>
+                    <h1>Smart Access Home</h1>
+                    <p class="subtitle">Reconocimiento Facial & Control de Puerta</p>
+                </div>
+            </div>
+
+            <div class="header-right-actions">
+                <!-- PWA Install Button -->
+                <button id="install-pwa-btn" class="btn btn-pwa hidden">📲 Instalar App</button>
+
+                <!-- Door Indicator -->
+                <div id="door-status-pill" class="status-pill locked">
+                    <span class="indicator-dot"></span>
+                    <span id="door-status-text">BLOQUEADA</span>
+                </div>
+            </div>
+        </header>
+
+        <!-- Main Grid Layout -->
+        <main class="main-content">
+            <!-- Left Column: Camera Feed & Lock Feedback -->
+            <section class="card camera-card">
+                <div class="card-header">
+                    <h2>📹 Cámara de Ingreso</h2>
+                    <div class="camera-controls">
+                        <button id="toggle-cam-btn" class="btn btn-secondary">⏳ Iniciando...</button>
+                        <button id="unlock-btn" class="btn btn-emerald">🔓 Abrir Puerta</button>
+                    </div>
+                </div>
+
+                <div class="video-container">
+                    <video id="video" autoplay playsinline muted></video>
+                    <canvas id="canvas-overlay"></canvas>
+
+                    <!-- Access Granted Green Glow Light Overlay -->
+                    <div id="access-light-overlay" class="access-glow hidden">
+                        <div class="glow-content">
+                            <div class="checkmark">✓</div>
+                            <div class="glow-title">ACCESO PERMITIDO</div>
+                            <div id="recognized-user-name" class="glow-subtitle">Bienvenido/a</div>
+                        </div>
+                    </div>
+                </div>
+            </section>
+
+            <!-- Right Column: Quick Actions & Keypad -->
+            <section class="right-panel">
+                <!-- Temporary Guest PIN Keypad Card -->
+                <div class="card pin-card">
+                    <div class="card-header">
+                        <h2>🔑 Acceso por Teclado PIN (Visitas)</h2>
+                    </div>
+                    <div class="pin-display-wrapper">
+                        <input type="password" id="pin-input" readonly placeholder="Ingresar Código PIN" maxlength="6">
+                        <button id="clear-pin-btn" class="btn-text">Borrar</button>
+                    </div>
+                    <div class="keypad-grid">
+                        <button class="key-btn" data-key="1">1</button>
+                        <button class="key-btn" data-key="2">2</button>
+                        <button class="key-btn" data-key="3">3</button>
+                        <button class="key-btn" data-key="4">4</button>
+                        <button class="key-btn" data-key="5">5</button>
+                        <button class="key-btn" data-key="6">6</button>
+                        <button class="key-btn" data-key="7">7</button>
+                        <button class="key-btn" data-key="8">8</button>
+                        <button class="key-btn" data-key="9">9</button>
+                        <button class="key-btn key-special" data-key="C">C</button>
+                        <button class="key-btn" data-key="0">0</button>
+                        <button class="key-btn key-submit" id="submit-pin-btn">OK</button>
+                    </div>
+                </div>
+
+                <!-- Registration & Passcode Actions -->
+                <div class="card actions-card">
+                    <button id="open-register-modal-btn" class="btn btn-primary btn-block">
+                        👤 Registrar Nuevo Residente
+                    </button>
+                    <button id="open-passcode-modal-btn" class="btn btn-purple btn-block">
+                        🎟️ Generar Clave Temporal de Visita
+                    </button>
+                </div>
+            </section>
+        </main>
+
+        <!-- Lower Section: Tabs for Logs, Users & AI Assistant -->
+        <section class="bottom-section">
+            <div class="tabs-header">
+                <button class="tab-btn active" data-tab="logs-tab">📜 Historial de Accesos</button>
+                <button class="tab-btn" data-tab="users-tab">👥 Residentes Registrados</button>
+                <button class="tab-btn" data-tab="pins-tab">🎫 Claves Temporales</button>
+                <button class="tab-btn" data-tab="ai-tab">🤖 Asistente IA</button>
+            </div>
+
+            <div class="tab-content-container">
+                <!-- Logs Tab -->
+                <div id="logs-tab" class="tab-pane active">
+                    <div class="filter-bar">
+                        <select id="log-filter-event" class="filter-select">
+                            <option value="ALL">🔍 Todos los Eventos</option>
+                            <option value="ENTRY">🟢 Entradas (ENTRY)</option>
+                            <option value="EXIT">🔵 Salidas (EXIT)</option>
+                            <option value="DENIED">🔴 Denegados / Desconocidos</option>
+                            <option value="DENIED_SPOOF">🚨 Alerta Antifraude (Fotos/Pantalla)</option>
+                        </select>
+                        <input type="text" id="log-search-name" class="filter-input"
+                            placeholder="🔍 Buscar por nombre...">
+                        <button id="cleanup-logs-btn" class="btn btn-secondary btn-sm"
+                            title="Depurar registros antiguos de más de 30 días">🧹 Depurar Historial Antiguo</button>
+                    </div>
+                    <div class="table-responsive">
+                        <table class="data-table">
+                            <thead>
+                                <tr>
+                                    <th>Fecha / Hora</th>
+                                    <th>Persona</th>
+                                    <th>Método</th>
+                                    <th>Evento</th>
+                                    <th>Confianza</th>
+                                </tr>
+                            </thead>
+                            <tbody id="logs-tbody">
+                                <tr>
+                                    <td colspan="5" class="text-center">Cargando registros...</td>
+                                </tr>
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+
+                <!-- Users Tab -->
+                <div id="users-tab" class="tab-pane">
+                    <div id="users-grid" class="users-grid">
+                        <p class="text-center">Cargando usuarios...</p>
+                    </div>
+                </div>
+
+                <!-- PINs Tab -->
+                <div id="pins-tab" class="tab-pane">
+                    <div class="table-responsive">
+                        <table class="data-table">
+                            <thead>
+                                <tr>
+                                    <th>Invitado/a</th>
+                                    <th>Código PIN</th>
+                                    <th>Válido Hasta</th>
+                                    <th>Estado</th>
+                                    <th>Usos</th>
+                                    <th>Acciones</th>
+                                </tr>
+                            </thead>
+                            <tbody id="pins-tbody">
+                                <tr>
+                                    <td colspan="6" class="text-center">Cargando claves temporales...</td>
+                                </tr>
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+
+                <!-- AI Assistant Tab -->
+                <div id="ai-tab" class="tab-pane">
+                    <div class="chat-container">
+                        <div id="chat-messages" class="chat-messages">
+                            <div class="chat-bubble bot-bubble">
+                                👋 ¡Hola! Soy tu asistente inteligente de control de acceso. ¿En qué puedo ayudarte hoy?
+                            </div>
+                        </div>
+                        <div class="chat-chips-container">
+                            <button class="chat-chip" data-query="Abre la puerta">🚪 Abrir Puerta</button>
+                            <button class="chat-chip" data-query="Genera una clave para Visita">🔑 Crear PIN
+                                Visita</button>
+                            <button class="chat-chip" data-query="¿Quién ha entrado hoy?">📜 ¿Quién entró hoy?</button>
+                            <button class="chat-chip" data-query="¿Quiénes son los residentes?">👥 Residentes</button>
+                        </div>
+                        <form id="chat-form" class="chat-input-row">
+                            <input type="text" id="chat-input"
+                                placeholder="Escribe una pregunta o comando (ej. ¿Quién entró hoy?)..."
+                                autocomplete="off">
+                            <button type="submit" class="btn btn-primary">Enviar</button>
+                        </form>
+                    </div>
+                </div>
+            </div>
+        </section>
+    </div>
+
+    <!-- Modal: Register Resident -->
+    <div id="register-modal" class="modal hidden">
+        <div class="modal-content glass-card">
+            <div class="modal-header">
+                <h3>Registrar Nuevo Residente</h3>
+                <button class="close-modal-btn">&times;</button>
+            </div>
+            <form id="register-form">
+                <div class="form-group">
+                    <label>Nombre Completo:</label>
+                    <input type="text" id="reg-name" required placeholder="Ej. Juan Pérez">
+                </div>
+                <div class="form-group">
+                    <label>Rol / Relación:</label>
+                    <select id="reg-role">
+                        <option value="Residente">Residente</option>
+                        <option value="Familiar">Familiar</option>
+                        <option value="Administrador">Administrador</option>
+                    </select>
+                </div>
+                <div class="form-group">
+                    <label>Captura de Rostro:</label>
+                    <div class="snapshot-preview-container">
+                        <div class="modal-video-wrapper">
+                            <canvas id="register-snapshot-canvas" width="320" height="240"></canvas>
+                            <span id="snapshot-live-badge" class="live-badge">🔴 EN VIVO</span>
+                        </div>
+                        <button type="button" id="capture-reg-photo-btn" class="btn btn-secondary btn-block">📷 Capturar
+                            Foto</button>
+                    </div>
+                </div>
+                <div class="modal-actions">
+                    <button type="submit" class="btn btn-primary">Guardar y Enrolar</button>
+                </div>
+            </form>
+        </div>
+    </div>
+
+    <!-- Modal: Create Temporary PIN -->
+    <div id="passcode-modal" class="modal hidden">
+        <div class="modal-content glass-card">
+            <div class="modal-header">
+                <h3>Generar Clave Temporal para Visita</h3>
+                <button class="close-modal-btn">&times;</button>
+            </div>
+            <form id="passcode-form">
+                <div class="form-group">
+                    <label>Nombre del Invitado/a:</label>
+                    <input type="text" id="guest-name" required placeholder="Ej. María García">
+                </div>
+                <div class="form-group">
+                    <label>Duración de la Validez (Horas):</label>
+                    <input type="number" id="guest-hours" value="4" min="1" max="72" required>
+                </div>
+                <div class="modal-actions">
+                    <button type="submit" class="btn btn-purple">Generar Código PIN</button>
+                </div>
+            </form>
+        </div>
+    </div>
+
+    <!-- Modal: Edit Resident -->
+    <div id="edit-user-modal" class="modal hidden">
+        <div class="modal-content glass-card">
+            <div class="modal-header">
+                <h3>Editar Residente</h3>
+                <button class="close-modal-btn">&times;</button>
+            </div>
+            <form id="edit-user-form">
+                <input type="hidden" id="edit-user-id">
+                <div class="form-group">
+                    <label>Nombre Completo:</label>
+                    <input type="text" id="edit-user-name" required>
+                </div>
+                <div class="form-group">
+                    <label>Rol / Relación:</label>
+                    <select id="edit-user-role">
+                        <option value="Residente">Residente</option>
+                        <option value="Familiar">Familiar</option>
+                        <option value="Administrador">Administrador</option>
+                    </select>
+                </div>
+                <div class="form-group">
+                    <label>Actualizar Foto (Opcional):</label>
+                    <div class="snapshot-preview-container">
+                        <div class="modal-video-wrapper">
+                            <canvas id="edit-snapshot-canvas" width="320" height="240"></canvas>
+                            <span id="edit-snapshot-live-badge" class="live-badge">🔴 EN VIVO</span>
+                        </div>
+                        <button type="button" id="capture-edit-photo-btn" class="btn btn-secondary btn-block">📷
+                            Capturar Nueva Foto</button>
+                    </div>
+                </div>
+                <div class="modal-actions">
+                    <button type="submit" class="btn btn-primary">Guardar Cambios</button>
+                </div>
+            </form>
+        </div>
+    </div>
+
+    <!-- Modal: iOS Installation Guide -->
+    <div id="ios-install-modal" class="modal hidden">
+        <div class="modal-content glass-card text-center">
+            <div class="modal-header">
+                <h3>📲 Instalar Smart Access en iPhone/iPad</h3>
+                <button class="close-modal-btn">&times;</button>
+            </div>
+            <div class="ios-instructions">
+                <p>Para tener Smart Access como una Aplicación independiente en tu pantalla de inicio:</p>
+                <ol class="ios-steps">
+                    <li>1. Toca el botón <strong>Compartir</strong> <span class="share-icon">⎋</span> en la barra
+                        inferior de Safari.</li>
+                    <li>2. Desplázate hacia abajo y selecciona <strong>"Agregar al inicio"</strong> ➕.</li>
+                    <li>3. Toca <strong>"Agregar"</strong> en la esquina superior derecha.</li>
+                </ol>
+            </div>
+            <button id="close-ios-modal-btn" class="btn btn-primary btn-block">¡Entendido!</button>
+        </div>
+    </div>
+
+    <script src="app.js"></script>
+</body>
+
+</html>

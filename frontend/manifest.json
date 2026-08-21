@@ -1,0 +1,25 @@
+{
+  "short_name": "SmartAccess",
+  "name": "Smart Access Home - Control de Acceso PWA",
+  "description": "Sistema de Reconocimiento Facial, Claves Temporales de Visita y Asistente Virtual para el Hogar",
+  "icons": [
+    {
+      "src": "https://img.icons8.com/color/192/000000/fingerprint-scan.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "https://img.icons8.com/color/512/000000/fingerprint-scan.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ],
+  "start_url": "/",
+  "background_color": "#0b0f17",
+  "theme_color": "#0b0f17",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "scope": "/"
+}

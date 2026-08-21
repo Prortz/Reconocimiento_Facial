@@ -1,0 +1,29 @@
+# Entorno Virtual Python
+.venv/
+venv/
+ENV/
+env/
+
+# Cachés de Python
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Archivos de Datos de Runtime (Base de datos local y fotos)
+data/*.sqlite
+data/snapshots/*
+!data/snapshots/.gitkeep
+data/faces/*
+!data/faces/.gitkeep
+
+# Variables de Entorno y Claves Privadas
+.env
+.env.local
+
+# Archivos de IDE y Sistema Operativo
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
