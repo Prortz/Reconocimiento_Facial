@@ -1,11 +1,13 @@
 import os
 import uuid
+import logging
 from pathlib import Path
 from datetime import datetime, timedelta
 from typing import Optional
 from fastapi import FastAPI, Depends, HTTPException, UploadFile, File, Form
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 from backend.database import (
@@ -13,19 +15,27 @@ from backend.database import (
     log_event, query_events, cleanup_old_events
 )
 from backend.face_engine import face_engine, get_deepface
+from backend.camera import camera_system
 from backend.passcode_engine import create_guest_passcode, verify_and_use_pin
 from backend.hardware_controller import hardware_system
-from backend.assistant import assistant_service
 from backend.main import execute_access_control_flow
+# Assistant removed to reduce resource usage
 
+logger = logging.getLogger("uvicorn.error")
 
 app = FastAPI(title="Smart Door Access Control & AI Assistant API")
 
 @app.on_event("startup")
 def startup_event():
-    """Pre-warms DB tables and DeepFace model in a single thread upon server boot."""
+    """Pre-warms DB tables, DeepFace model, and starts RTSP background reader if needed."""
     init_db()
     get_deepface()
+    # Auto-start persistent RTSP reader if IP camera is the default source
+    if camera_system.active_source != "WEBCAM":
+        import threading
+        t = threading.Thread(target=camera_system._start_reader_with_autodiscover, daemon=True)
+        t.start()
+        logger.info(f"Startup: iniciando RTSPReader para {camera_system.active_source}")
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 
@@ -59,7 +69,15 @@ app.mount("/faces", StaticFiles(directory=str(FACES_DIR)), name="faces")
 
 # Pydantic Request Schemas
 class FramePayload(BaseModel):
-    image: str  # Base64 string from webcam/mobile camera
+    image: Optional[str] = None  # Base64 string from webcam/mobile camera
+
+class CameraSelectPayload(BaseModel):
+    source: str
+    ip: Optional[str] = None
+    user: Optional[str] = None
+    password: Optional[str] = None
+    custom_url: Optional[str] = None
+    stream_path: Optional[str] = None  # e.g. /stream1, /stream2 for Mercusys
 
 class PinVerifyPayload(BaseModel):
     pin: str
@@ -79,11 +97,108 @@ class ChatPayload(BaseModel):
 
 # API Routes
 
+@app.get("/api/camera/sources")
+def get_camera_sources():
+    """Returns available camera sources, active selection, and IP camera status."""
+    return camera_system.get_camera_info()
+
+@app.post("/api/camera/select")
+def select_active_camera(payload: CameraSelectPayload):
+    """Sets active camera source (WEBCAM, MERCUSYS, EZVIZ, CUSTOM) and updates parameters."""
+    res = camera_system.set_active_source(
+        source=payload.source,
+        custom_url=payload.custom_url,
+        ip=payload.ip,
+        user=payload.user,
+        password=payload.password,
+        stream_path=payload.stream_path
+    )
+    return {"status": "SUCCESS", "camera": res}
+
+@app.get("/api/camera/stream")
+def stream_video_feed():
+    """MJPEG multipart stream for IP cameras."""
+    return StreamingResponse(
+        camera_system.generate_mjpeg_stream(),
+        media_type="multipart/x-mixed-replace; boundary=frame",
+        headers={"Cache-Control": "no-cache, no-store", "Pragma": "no-cache"}
+    )
+
+@app.get("/api/camera/frame")
+def get_single_frame():
+    """
+    Returns a single JPEG frame from the active camera buffer.
+    Lightweight alternative to MJPEG — JS polls this at 100-200ms intervals.
+    No blocking: returns instantly from background reader buffer.
+    """
+    import cv2, base64, numpy as np
+    frame = None
+
+    if camera_system.active_source != "WEBCAM":
+        frame = camera_system._reader.get_frame()
+
+    if frame is None:
+        # Status image while connecting
+        img = np.zeros((480, 640, 3), dtype=np.uint8)
+        img[:] = (20, 15, 30)
+        msg = camera_system._reader.error or "Conectando camara IP..."
+        cv2.putText(img, "Conectando...", (30, 220), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 180, 255), 2)
+        cv2.putText(img, msg[:60], (30, 270), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (160, 160, 160), 1)
+        frame = img
+
+    ret, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 70])
+    if not ret:
+        raise HTTPException(status_code=500, detail="Error encoding frame")
+
+    from fastapi.responses import Response
+    return Response(
+        content=buf.tobytes(),
+        media_type="image/jpeg",
+        headers={"Cache-Control": "no-cache, no-store, must-revalidate", "Pragma": "no-cache"}
+    )
+
+
+@app.get("/api/camera/snapshot")
+def get_camera_snapshot():
+    """Captures a snapshot frame from the currently active selected camera."""
+    success, rel_path, source_used, err_msg = camera_system.capture_snapshot()
+    if not success:
+        raise HTTPException(status_code=500, detail=f"Error al capturar fotograma: {err_msg}")
+    
+    # Read snapshot file and return as base64 for modal preview compatibility
+    import base64
+    full_path = BASE_DIR / rel_path.lstrip("/")
+    if full_path.exists():
+        with open(full_path, "rb") as f:
+            b64_data = base64.b64encode(f.read()).decode("utf-8")
+        return {
+            "status": "SUCCESS",
+            "snapshot_path": rel_path,
+            "source_used": source_used,
+            "image": f"data:image/jpeg;base64,{b64_data}"
+        }
+    return {"status": "SUCCESS", "snapshot_path": rel_path, "source_used": source_used}
+
 @app.post("/api/recognize")
 def recognize_face_endpoint(payload: FramePayload, db: Session = Depends(get_db)):
     """Receives camera frame, performs face recognition & triggers hardware lock if valid."""
-    result = face_engine.detect_and_recognize(payload.image, db)
+    import base64
+    frame_b64 = payload.image
+
+    # If no frame from browser and RTSP camera active, read instantly from background buffer
+    if not frame_b64 and camera_system.active_source != "WEBCAM":
+        frame = camera_system._reader.get_frame()  # instant, no blocking
+        if frame is not None:
+            import cv2
+            _, buf = cv2.imencode(".jpg", frame)
+            frame_b64 = base64.b64encode(buf.tobytes()).decode("utf-8")
+
+    if not frame_b64:
+        return {"error": "Sin fotograma disponible (RTSP aún conectando)", "faces": []}
+
+    result = face_engine.detect_and_recognize(frame_b64, db)
     return result
+
 
 @app.post("/api/register-face")
 async def register_user_face(
@@ -411,10 +526,9 @@ def cleanup_old_access_logs(days: int = LOG_RETENTION_DAYS, db: Session = Depend
     return {"status": "SUCCESS", "deleted_events": deleted_events, "deleted_legacy_logs": deleted_legacy, "retention_days": days}
 
 @app.post("/api/assistant")
-def chat_assistant_endpoint(payload: ChatPayload, db: Session = Depends(get_db)):
-    """Process prompt with AI assistant."""
-    response_text = assistant_service.process_message(payload.message, db)
-    return {"response": response_text}
+def chat_assistant_endpoint(payload: ChatPayload):
+    """Assistant disabled to reduce resource usage."""
+    return {"response": "Asistente deshabilitado para optimizar recursos del sistema."}
 
 @app.post("/api/hardware/unlock")
 def trigger_manual_unlock():

@@ -15,10 +15,12 @@ from sqlalchemy.orm import Session
 from backend.config import (
     SNAPSHOTS_DIR, FACES_DIR, FACE_SIMILARITY_THRESHOLD,
     COOLDOWN_SECONDS, FACE_MODEL, FACE_DETECTOR,
-    ENABLE_LIVENESS_DETECTION, LIVENESS_THRESHOLD
+    ENABLE_LIVENESS_DETECTION, LIVENESS_THRESHOLD,
+    ENABLE_PREPROCESSING, MIN_LAPLACIAN_SHARPNESS, ENABLE_CLAHE_ENHANCEMENT
 )
 from backend.database import User, AccessLog, log_event
 from backend.hardware_controller import hardware_system
+
 
 logger = logging.getLogger("FaceEngine")
 
@@ -129,35 +131,77 @@ class FaceEngine:
         aligned = cv2.warpAffine(img, M, (w, h), flags=cv2.INTER_CUBIC)
         return aligned
 
+    def compute_laplacian_sharpness(self, img_gray: np.ndarray) -> float:
+        """Computes variance of Laplacian on grayscale image to evaluate focus/sharpness."""
+        if img_gray is None or img_gray.size == 0:
+            return 0.0
+        return float(cv2.Laplacian(img_gray, cv2.CV_64F).var())
+
+    def preprocess_face_chip(self, face_bgr: np.ndarray) -> Tuple[np.ndarray, float, bool]:
+        """
+        Preprocessing Pipeline:
+        1. Grayscale conversion.
+        2. Bilateral noise reduction filter while maintaining facial edge contrast.
+        3. CLAHE (Contrast Limited Adaptive Histogram Equalization) for illumination normalization.
+        4. Laplacian focus & sharpness variance evaluation.
+        Returns: (processed_bgr: np.ndarray, sharpness_score: float, is_sharp: bool)
+        """
+        if face_bgr is None or face_bgr.size == 0:
+            return face_bgr, 0.0, False
+
+        gray = cv2.cvtColor(face_bgr, cv2.COLOR_BGR2GRAY)
+        sharpness = self.compute_laplacian_sharpness(gray)
+        is_sharp = sharpness >= MIN_LAPLACIAN_SHARPNESS
+
+        if not ENABLE_PREPROCESSING:
+            return face_bgr, sharpness, is_sharp
+
+        # 1. Denoising using Bilateral Filter
+        denoised_gray = cv2.bilateralFilter(gray, d=5, sigmaColor=50, sigmaSpace=50)
+
+        # 2. Illumination/Contrast Enhancement with CLAHE
+        if ENABLE_CLAHE_ENHANCEMENT:
+            clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+            enhanced_gray = clahe.apply(denoised_gray)
+        else:
+            enhanced_gray = denoised_gray
+
+        # Convert back to BGR for 3-channel model compatibility
+        processed_bgr = cv2.cvtColor(enhanced_gray, cv2.COLOR_GRAY2BGR)
+
+        return processed_bgr, sharpness, is_sharp
+
     def check_liveness(self, face_chip: np.ndarray) -> Tuple[bool, float, str]:
         """
-        Liveness Detection / Anti-Spoofing:
-        Combines Laplacian texture variance and color space chrominance analysis
-        to detect printed photos or digital smartphone/tablet screens.
+        Liveness Detection / Anti-Spoofing.
+        Uses Laplacian texture variance + YCrCb chrominance analysis.
+        is_live is determined by liveness_score >= LIVENESS_THRESHOLD (from config).
+
+        RTSP/H.264 cameras compress video — score for real faces is typically 0.3-0.7.
+        LIVENESS_THRESHOLD should be 0.10-0.20 for IP cameras.
         """
         if face_chip is None or face_chip.size == 0:
             return False, 0.0, "Empty face chip"
 
         gray = cv2.cvtColor(face_chip, cv2.COLOR_BGR2GRAY)
-        
-        # 1. Texture Variance (Laplacian Focus Score)
-        # Printed images & digital screens suffer from moiré patterns or over-smoothing
+
+        # 1. Texture Variance (Laplacian) — compressed by H.264, naturally lower
         laplacian_var = float(cv2.Laplacian(gray, cv2.CV_64F).var())
-        
-        # 2. Color Channel Distribution in YCrCb space
+
+        # 2. Color chrominance in YCrCb — real skin has natural variance
         ycrcb = cv2.cvtColor(face_chip, cv2.COLOR_BGR2YCrCb)
-        cr_channel = ycrcb[:, :, 1]
-        cb_channel = ycrcb[:, :, 2]
-        cr_std = float(np.std(cr_channel))
-        cb_std = float(np.std(cb_channel))
-        
-        # Combined texture + color variance score
-        liveness_score = (laplacian_var / 150.0) * 0.5 + ((cr_std + cb_std) / 20.0) * 0.5
+        cr_std = float(np.std(ycrcb[:, :, 1]))
+        cb_std = float(np.std(ycrcb[:, :, 2]))
+
+        # Score: weighted combination. Real RTSP face scores ~ 0.30-0.70
+        tex_score   = min(laplacian_var / 60.0, 1.0)       # texture (60 = softer norm for RTSP)
+        color_score = min((cr_std + cb_std) / 10.0, 1.0)   # chrominance
+        liveness_score = float(tex_score * 0.35 + color_score * 0.65)
         liveness_score = float(np.clip(liveness_score, 0.0, 1.0))
-        
-        # Check against LIVENESS_THRESHOLD
-        is_live = laplacian_var > 15.0 and cr_std > 2.0 and cb_std > 2.0
-        
+
+        # Use configurable LIVENESS_THRESHOLD — set to 0.10 for RTSP cameras
+        is_live = liveness_score >= LIVENESS_THRESHOLD
+
         reason = "Piel Real Detectada" if is_live else "Posible Pantalla o Foto Impresa"
         return is_live, liveness_score, reason
 
@@ -330,8 +374,22 @@ class FaceEngine:
             if face_chip.size == 0:
                 continue
 
-            # 2. Liveness Detection / Anti-Spoofing Check
-            is_live, liveness_score, liveness_reason = self.check_liveness(face_chip)
+            # 2. Image Preprocessing & Laplacian Blur Filter Check
+            processed_chip, laplacian_score, is_sharp = self.preprocess_face_chip(face_chip)
+            if not is_sharp:
+                logger.warning(f"Fotograma borroso descartado: Laplacian score={laplacian_score:.1f} < {MIN_LAPLACIAN_SHARPNESS}")
+                results.append({
+                    "box": {"x": int(x), "y": int(y), "w": int(w), "h": int(h)},
+                    "name": "FOTOGRAMA BORROSO",
+                    "status": "LOW_QUALITY_BLUR",
+                    "confidence": round(laplacian_score, 1),
+                    "laplacian_score": round(laplacian_score, 1)
+                })
+                continue
+
+            # 3. Liveness Detection / Anti-Spoofing Check using preprocessed chip
+            is_live, liveness_score, liveness_reason = self.check_liveness(processed_chip)
+
             
             if ENABLE_LIVENESS_DETECTION and not is_live:
                 # Spoof detected! Deny access and log warning
@@ -362,8 +420,8 @@ class FaceEngine:
                 })
                 continue
 
-            # 3. Deep Learning Embedding Extraction (ArcFace / FaceNet512)
-            current_embedding = self.extract_face_embedding(face_chip)
+            # 4. Deep Learning Embedding Extraction (ArcFace / FaceNet512)
+            current_embedding = self.extract_face_embedding(processed_chip)
 
             best_match_user: Optional[User] = None
             best_similarity = 0.0

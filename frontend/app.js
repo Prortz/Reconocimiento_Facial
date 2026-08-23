@@ -58,7 +58,20 @@ const chatInput = document.getElementById("chat-input");
 const chatMessages = document.getElementById("chat-messages");
 const chatChips = document.querySelectorAll(".chat-chip");
 
+// DOM Elements
+const cameraSelector = document.getElementById("camera-selector");
+const cameraInfoBadge = document.getElementById("camera-info-badge");
+const mjpegStream = document.getElementById("mjpeg-stream");
+const configCamBtn = document.getElementById("config-cam-btn");
+const cameraConfigModal = document.getElementById("camera-config-modal");
+const cameraConfigForm = document.getElementById("camera-config-form");
+const cfgCamIp = document.getElementById("cfg-cam-ip");
+const cfgCamUser = document.getElementById("cfg-cam-user");
+const cfgCamPass = document.getElementById("cfg-cam-pass");
+const cfgCamPath = document.getElementById("cfg-cam-path");
+
 // Application State
+let activeCameraSource = "WEBCAM";
 let isCameraActive = false;
 let mediaStream = null;
 let recognitionInterval = null;
@@ -68,6 +81,152 @@ let isRegisterSnapshotCaptured = false;
 let isEditSnapshotCaptured = false;
 let currentEnteredPin = "";
 let modalStreamInterval = null;
+
+// Initialize Camera Sources and sync selector
+async function loadCameraSources() {
+    try {
+        const res = await fetch(`${API_BASE}/api/camera/sources`);
+        const data = await res.json();
+        if (data && data.active_source) {
+            activeCameraSource = data.active_source;
+            if (cameraSelector) cameraSelector.value = activeCameraSource;
+            if (cfgCamIp && data.mercusys_ip) cfgCamIp.value = data.mercusys_ip;
+            if (cfgCamUser && data.mercusys_user) cfgCamUser.value = data.mercusys_user;
+            updateCameraBadge(data);
+        }
+    } catch (e) {
+        console.warn("Error al cargar fuentes de cámara:", e);
+    }
+}
+
+if (cameraSelector) {
+    cameraSelector.addEventListener("change", async (e) => {
+        const selectedSource = e.target.value;
+        try {
+            const res = await fetch(`${API_BASE}/api/camera/select`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ source: selectedSource })
+            });
+            const data = await res.json();
+            if (data.status === "SUCCESS") {
+                activeCameraSource = selectedSource;
+                updateCameraBadge(data.camera);
+                switchCameraMode(selectedSource);
+            }
+        } catch (err) {
+            alert("Error al cambiar la fuente de cámara");
+        }
+    });
+}
+
+if (configCamBtn) {
+    configCamBtn.addEventListener("click", () => {
+        if (cameraConfigModal) cameraConfigModal.classList.remove("hidden");
+    });
+}
+
+if (cameraConfigForm) {
+    cameraConfigForm.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const newIp = cfgCamIp ? cfgCamIp.value.trim() : "";
+        const newUser = cfgCamUser ? cfgCamUser.value.trim() : "admin";
+        const newPass = cfgCamPass ? cfgCamPass.value.trim() : "admin123";
+
+        if (!newIp) {
+            alert("Ingrese una dirección IP válida");
+            return;
+        }
+
+        try {
+            const payload = {
+                source: "MERCUSYS",
+                ip: newIp,
+                user: newUser,
+                password: newPass
+            };
+            const customPath = cfgCamPath ? cfgCamPath.value.trim() : "";
+            if (customPath) payload.stream_path = customPath;
+
+            const res = await fetch(`${API_BASE}/api/camera/select`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify(payload)
+            });
+            const data = await res.json();
+            if (data.status === "SUCCESS") {
+                activeCameraSource = "MERCUSYS";
+                if (cameraSelector) cameraSelector.value = "MERCUSYS";
+                updateCameraBadge(data.camera);
+                if (cameraConfigModal) cameraConfigModal.classList.add("hidden");
+                switchCameraMode("MERCUSYS");
+            }
+        } catch (err) {
+            alert("Error al guardar la configuración de cámara IP");
+        }
+    });
+}
+
+function updateCameraBadge(camInfo) {
+    if (!cameraInfoBadge) return;
+    if (activeCameraSource === "MERCUSYS") {
+        cameraInfoBadge.innerHTML = `<span>🎥 Mercusys MC 200_209c (<strong>${camInfo.mercusys_ip || '192.168.1.59'}</strong>)</span> | <span>⚡ Preprocesamiento: Filtro Laplaciano + CLAHE</span>`;
+    } else if (activeCameraSource === "WEBCAM") {
+        cameraInfoBadge.innerHTML = `<span>💻 Cámara Web Local (Navegador)</span> | <span>⚡ Preprocesamiento: Filtro Laplaciano + CLAHE</span>`;
+    } else {
+        cameraInfoBadge.innerHTML = `<span>📹 Cámara IP RTSP (${activeCameraSource})</span> | <span>⚡ Preprocesamiento: Filtro Laplaciano + CLAHE</span>`;
+    }
+}
+
+function switchCameraMode(source) {
+    stopCamera();
+    if (source === "WEBCAM") {
+        // Stop IP camera polling
+        if (window._ipCamPollInterval) {
+            clearInterval(window._ipCamPollInterval);
+            window._ipCamPollInterval = null;
+        }
+        if (mjpegStream) {
+            mjpegStream.classList.add("hidden");
+            mjpegStream.src = "";
+        }
+        if (video) video.classList.remove("hidden");
+        startCamera();
+    } else {
+        // IP Camera mode: poll /api/camera/frame every 100ms for smooth display
+        if (video) {
+            video.classList.add("hidden");
+            video.srcObject = null;
+        }
+        if (mjpegStream) {
+            mjpegStream.classList.remove("hidden");
+            // Preload each frame before displaying to avoid black flicker
+            let _loadingFrame = false;
+            const updateFrame = () => {
+                if (_loadingFrame) return; // skip if still loading previous frame
+                _loadingFrame = true;
+                const img = new Image();
+                img.onload = () => {
+                    mjpegStream.src = img.src;
+                    _loadingFrame = false;
+                };
+                img.onerror = () => { _loadingFrame = false; };
+                img.src = `${API_BASE}/api/camera/frame?t=${Date.now()}`;
+            };
+            updateFrame(); // immediate first frame
+            if (window._ipCamPollInterval) clearInterval(window._ipCamPollInterval);
+            window._ipCamPollInterval = setInterval(updateFrame, 120); // ~8 FPS display
+        }
+        isCameraActive = true;
+        toggleCamBtn.textContent = "⏹️ Detener";
+
+        // Start recognition polling loop from active camera
+        if (recognitionInterval) clearInterval(recognitionInterval);
+        recognitionInterval = setInterval(processFrame, 600);
+    }
+}
+
+
 
 // Initialize Camera with mobile constraint fallbacks
 async function startCamera() {
@@ -100,7 +259,6 @@ async function startCamera() {
         console.error("Camera access error:", err);
         isCameraActive = false;
         toggleCamBtn.textContent = "▶️ Iniciar Cámara";
-        // Mostrar error en el area de video en lugar de un alert bloqueante
         const videoContainer = video.parentElement;
         let errMsg = videoContainer.querySelector('.camera-error-msg');
         if (!errMsg) {
@@ -110,7 +268,7 @@ async function startCamera() {
             videoContainer.style.position = 'relative';
             videoContainer.appendChild(errMsg);
         }
-        errMsg.innerHTML = '⚠️ No se pudo acceder a la cámara.<br><small>Verifica los permisos del navegador.</small>';
+        errMsg.innerHTML = '⚠️ No se pudo acceder a la cámara local.<br><small>Seleccione Mercusys IP o revise permisos.</small>';
         setTimeout(() => { if (errMsg) errMsg.remove(); }, 5000);
     } finally {
         toggleCamBtn.disabled = false;
@@ -120,8 +278,19 @@ async function startCamera() {
 function stopCamera() {
     if (mediaStream) {
         mediaStream.getTracks().forEach(track => track.stop());
-        video.srcObject = null;
+        mediaStream = null;
     }
+    // Stop IP camera JPEG polling
+    if (window._ipCamPollInterval) {
+        clearInterval(window._ipCamPollInterval);
+        window._ipCamPollInterval = null;
+    }
+    if (mjpegStream) {
+        mjpegStream.src = "";
+    }
+    video.srcObject = null;
+    video.removeAttribute("src");
+
     if (recognitionInterval) {
         clearInterval(recognitionInterval);
     }
@@ -132,27 +301,30 @@ function stopCamera() {
 
 toggleCamBtn.addEventListener("click", () => {
     if (isCameraActive) stopCamera();
-    else startCamera();
+    else switchCameraMode(activeCameraSource);
 });
 
 // Process Frame & Send to API
 async function processFrame() {
-    if (!isCameraActive || video.paused || video.ended) return;
+    if (!isCameraActive) return;
 
-    // Capture frame to offscreen canvas
-    const offCanvas = document.createElement("canvas");
-    offCanvas.width = video.videoWidth || 640;
-    offCanvas.height = video.videoHeight || 480;
-    const offCtx = offCanvas.getContext("2d");
-    offCtx.drawImage(video, 0, 0, offCanvas.width, offCanvas.height);
+    let payloadImage = null;
 
-    const frameBase64 = offCanvas.toDataURL("image/jpeg", 0.7);
+    if (activeCameraSource === "WEBCAM" && mediaStream && video && !video.paused && !video.ended) {
+        // Capture local canvas frame
+        const offCanvas = document.createElement("canvas");
+        offCanvas.width = video.videoWidth || 640;
+        offCanvas.height = video.videoHeight || 480;
+        const offCtx = offCanvas.getContext("2d");
+        offCtx.drawImage(video, 0, 0, offCanvas.width, offCanvas.height);
+        payloadImage = offCanvas.toDataURL("image/jpeg", 0.7);
+    }
 
     try {
         const response = await fetch(`${API_BASE}/api/recognize`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ image: frameBase64 })
+            body: JSON.stringify({ image: payloadImage })
         });
         const data = await response.json();
 
@@ -170,6 +342,7 @@ async function processFrame() {
         console.error("Recognition API error:", err);
     }
 }
+
 
 // Draw Face Bounding Boxes
 function drawOverlay(faces) {
@@ -315,7 +488,7 @@ function startModalLiveStream(targetCanvas, badge, btn) {
     if (modalStreamInterval) clearInterval(modalStreamInterval);
 
     if (badge) {
-        badge.textContent = "🔴 EN VIVO";
+        badge.textContent = `🔴 EN VIVO (${activeCameraSource})`;
         badge.classList.remove("captured");
     }
 
@@ -324,14 +497,34 @@ function startModalLiveStream(targetCanvas, badge, btn) {
         btn.className = "btn btn-secondary btn-block";
     }
 
-    modalStreamInterval = setInterval(() => {
-        if (isCameraActive && video && video.readyState >= 2 && video.videoWidth > 0 && targetCanvas) {
-            targetCanvas.width = 320;
-            targetCanvas.height = 240;
-            const ctx = targetCanvas.getContext("2d");
-            ctx.drawImage(video, 0, 0, 320, 240);
+    modalStreamInterval = setInterval(async () => {
+        if (!targetCanvas) return;
+        
+        if (activeCameraSource === "WEBCAM") {
+            if (isCameraActive && video && video.readyState >= 2 && video.videoWidth > 0) {
+                targetCanvas.width = 320;
+                targetCanvas.height = 240;
+                const ctx = targetCanvas.getContext("2d");
+                ctx.drawImage(video, 0, 0, 320, 240);
+            }
+        } else {
+            // Mercusys or IP Camera RTSP snapshot preview
+            try {
+                const res = await fetch(`${API_BASE}/api/camera/snapshot`);
+                const data = await res.json();
+                if (data.image) {
+                    const imgObj = new Image();
+                    imgObj.onload = () => {
+                        targetCanvas.width = 320;
+                        targetCanvas.height = 240;
+                        const ctx = targetCanvas.getContext("2d");
+                        ctx.drawImage(imgObj, 0, 0, 320, 240);
+                    };
+                    imgObj.src = data.image;
+                }
+            } catch (e) { }
         }
-    }, 33);
+    }, activeCameraSource === "WEBCAM" ? 40 : 450);
 }
 
 function stopModalLiveStream() {
@@ -359,19 +552,28 @@ closeModalButtons.forEach(b => b.addEventListener("click", () => {
 }));
 
 // Capture / Retake Photo for Resident Registration
-captureRegPhotoBtn.addEventListener("click", () => {
-    if (!isCameraActive) {
-        alert("Inicie la cámara primero.");
-        return;
-    }
-
+captureRegPhotoBtn.addEventListener("click", async () => {
     if (!isRegisterSnapshotCaptured) {
         stopModalLiveStream();
-        currentRegisterSnapshotBase64 = regSnapshotCanvas.toDataURL("image/jpeg", 0.9);
+        if (activeCameraSource !== "WEBCAM") {
+            try {
+                const res = await fetch(`${API_BASE}/api/camera/snapshot`);
+                const data = await res.json();
+                if (data.image) {
+                    currentRegisterSnapshotBase64 = data.image;
+                } else {
+                    currentRegisterSnapshotBase64 = regSnapshotCanvas.toDataURL("image/jpeg", 0.9);
+                }
+            } catch (e) {
+                currentRegisterSnapshotBase64 = regSnapshotCanvas.toDataURL("image/jpeg", 0.9);
+            }
+        } else {
+            currentRegisterSnapshotBase64 = regSnapshotCanvas.toDataURL("image/jpeg", 0.9);
+        }
         isRegisterSnapshotCaptured = true;
 
         if (regSnapshotLiveBadge) {
-            regSnapshotLiveBadge.textContent = "✅ FOTO CAPTURADA";
+            regSnapshotLiveBadge.textContent = `✅ FOTO CAPTURADA (${activeCameraSource})`;
             regSnapshotLiveBadge.classList.add("captured");
         }
         captureRegPhotoBtn.textContent = "🔄 Tomar Otra Foto";
@@ -382,6 +584,7 @@ captureRegPhotoBtn.addEventListener("click", () => {
         startModalLiveStream(regSnapshotCanvas, regSnapshotLiveBadge, captureRegPhotoBtn);
     }
 });
+
 
 // Save Resident Registration Form
 registerForm.addEventListener("submit", async (e) => {
@@ -749,9 +952,10 @@ async function deletePasscode(id) {
 }
 
 // Start App
-// FIX: startCamera solo al inicio, refreshLogs ya lo llama el tab activo por defecto
+loadCameraSources();
 startCamera().catch(err => console.warn("[Camera] No se pudo iniciar automáticamente:", err));
 refreshLogs();
+
 
 // PWA Service Worker Registration & Installation Manager
 if ("serviceWorker" in navigator) {
