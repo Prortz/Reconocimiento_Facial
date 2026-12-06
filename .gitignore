@@ -27,3 +27,7 @@ data/faces/*
 *.swp
 .DS_Store
 Thumbs.db
+
+# Fotos de rostros: son datos biométricos y no deben subirse al repositorio
+backend/faces/
+test_frame.jpg
